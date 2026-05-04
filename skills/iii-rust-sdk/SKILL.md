@@ -24,10 +24,10 @@ Add to `Cargo.toml`:
 | Export                                             | Purpose                                                                          |
 | -------------------------------------------------- | -------------------------------------------------------------------------------- |
 | `register_worker(url, InitOptions)`                | Connect to the engine, returns `III` client                                      |
-| `III::register_function(RegisterFunction::new(id, handler))` | Register a sync function using the builder API                          |
-| `III::register_function(RegisterFunction::new_async(id, handler))` | Register an async function using the builder API                    |
-| `III::register_function_with(msg, handler)`        | Two-arg convenience method for function registration                             |
-| `RegisterFunction`                                 | Builder with `.description()` and auto-generated request schemas via `schemars`  |
+| `III::register_function(id, RegisterFunction::new(handler))` | Register a sync function. Accepts typed handlers (schemas auto-extracted via `schemars`) and `Fn(Value) -> Result<Value, IIIError>` closures. Handler error type must be `IIIError`. |
+| `III::register_function(id, RegisterFunction::new_async(handler))` | Async equivalent of `new`. Same dual-shape support. |
+| `III::register_function(id, RegisterFunction::http(http_config))` | Register an HTTP-invoked function (Lambda, Workers, etc.) — no local handler. |
+| `RegisterFunction`                                 | Builder with `.description()`, `.metadata()`, `.request_format()`, `.response_format()` |
 | `III::register_trigger(type, function_id, config)` | Bind a trigger to a function                                                     |
 | `III::trigger(TriggerRequest)`                     | Invoke a function                                                                |
 | `TriggerAction::Void`                              | Fire-and-forget invocation                                                       |
