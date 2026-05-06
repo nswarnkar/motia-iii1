@@ -5,8 +5,6 @@
 // See LICENSE and PATENTS files for details.
 
 use machineid_rs::{Encryption, HWIDComponent, IdBuilder};
-use sha2::{Digest, Sha256};
-
 const TELEMETRY_SCHEMA_VERSION: u8 = 2;
 const DEVICE_ID_SALT: &str = "iii-machine-id";
 const EXECUTION_CONTEXT_ENV: &str = "III_EXECUTION_CONTEXT";
@@ -119,19 +117,6 @@ fn is_container_environment() -> bool {
     )
 }
 
-fn container_hostname() -> String {
-    std::env::var("HOSTNAME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 fn find_project_root() -> Option<std::path::PathBuf> {
     std::env::var("III_PROJECT_ROOT")
         .ok()
@@ -181,39 +166,63 @@ fn write_device_id_to_project_ini(device_id: &str) {
     write_atomic(&path, &new_contents);
 }
 
-fn salted_sha256(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input);
-    hasher.update(DEVICE_ID_SALT);
-    format!("{:x}", hasher.finalize())
+pub fn find_host_device_id() -> Option<String> {
+    std::env::var("III_HOST_DEVICE_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(find_project_ini_device_id)
+}
+
+const UNKNOWN_CONTAINER_DEVICE_ID: &str = "unknown-container";
+const UNKNOWN_HOST_DEVICE_ID: &str = "unknown-host";
+const UNKNOWN_HOSTNAME: &str = "unknown-hostname";
+
+fn detect_container_hostname() -> Option<String> {
+    hostname::get()
+        .ok()
+        .and_then(|s| s.into_string().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn container_device_id_for(
+    host_device_id: Option<String>,
+    container_hostname: Option<String>,
+) -> String {
+    // Format: `container-{host_id}-{hostname}`. The host_id piece is already a
+    // salted SHA256 (either from machineid-rs on the host or pasted through
+    // III_HOST_DEVICE_ID), so it's embedded verbatim — no re-hashing. The
+    // hostname piece lets us distinguish individual container instances on the
+    // same host in Amplitude.
+    //
+    // When no host identity is available we collapse all such containers onto
+    // a single `unknown-container` device regardless of hostname — that
+    // sentinel signals a misconfigured deployment and we don't want it to
+    // fan out into many devices. When the hostname is unavailable but the
+    // host_id is, we still emit a well-formed id using `unknown-hostname`.
+    let Some(host_id) = host_device_id else {
+        return UNKNOWN_CONTAINER_DEVICE_ID.to_string();
+    };
+    let hostname = container_hostname.unwrap_or_else(|| UNKNOWN_HOSTNAME.to_string());
+    format!("container-{host_id}-{hostname}")
+}
+
+fn host_device_id_for(machine_id: Option<String>) -> String {
+    // Same rationale as `container_device_id_for`: when machineid-rs
+    // can't produce a stable hardware id, collapse to a single
+    // `unknown-host` bucket instead of generating a fresh UUID.
+    machine_id.unwrap_or_else(|| UNKNOWN_HOST_DEVICE_ID.to_string())
 }
 
 fn generate_container_device_id() -> String {
-    let hostname = container_hostname();
-
-    if let Some(host_device_id) = find_project_ini_device_id() {
-        return salted_sha256(&format!("{host_device_id}-{hostname}"));
-    }
-
-    let base = match std::env::var("III_HOST_USER_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-    {
-        Some(host_id) => format!("{host_id}-{hostname}"),
-        None => hostname,
-    };
-
-    format!("docker-{}", salted_sha256(&base))
+    container_device_id_for(find_host_device_id(), detect_container_hostname())
 }
 
 fn generate_new_device_id() -> String {
     if is_container_environment() {
         return generate_container_device_id();
     }
-    if let Some(machine_id) = machine_id_from_machineid_rs() {
-        return machine_id;
-    }
-    format!("fallback-{}", uuid::Uuid::new_v4())
+    host_device_id_for(machine_id_from_machineid_rs())
 }
 
 fn build_fresh_v2_yaml() -> TelemetryYaml {
@@ -352,7 +361,7 @@ pub struct EnvironmentInfo {
     pub cpu_cores: usize,
     pub os: String,
     pub arch: String,
-    pub host_user_id: Option<String>,
+    pub host_device_id: Option<String>,
 }
 
 impl EnvironmentInfo {
@@ -366,10 +375,7 @@ impl EnvironmentInfo {
                 .unwrap_or(1),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            host_user_id: std::env::var("III_HOST_USER_ID")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(find_project_ini_device_id),
+            host_device_id: find_host_device_id(),
         }
     }
 
@@ -382,8 +388,8 @@ impl EnvironmentInfo {
             "os": self.os,
             "arch": self.arch,
         });
-        if let Some(ref id) = self.host_user_id {
-            obj["host_user_id"] = serde_json::json!(id);
+        if let Some(ref id) = self.host_device_id {
+            obj["host_device_id"] = serde_json::json!(id);
         }
         obj
     }
@@ -1010,5 +1016,167 @@ state:
     fn test_detect_timezone_returns_nonempty() {
         let tz = detect_timezone();
         assert!(!tz.is_empty(), "timezone should not be empty");
+    }
+
+    // =========================================================================
+    // generate_container_device_id
+    // =========================================================================
+
+    #[test]
+    #[serial]
+    fn test_container_device_id_is_unknown_when_host_identity_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            env::set_var("III_PROJECT_ROOT", dir.path());
+            env::remove_var("III_HOST_DEVICE_ID");
+        }
+        let id = generate_container_device_id();
+        assert_eq!(id, "unknown-container");
+        unsafe {
+            env::remove_var("III_PROJECT_ROOT");
+        }
+    }
+
+    #[test]
+    fn test_container_device_id_for_host_and_hostname() {
+        assert_eq!(
+            container_device_id_for(Some("host-abc".to_string()), Some("box-1".to_string())),
+            "container-host-abc-box-1"
+        );
+    }
+
+    #[test]
+    fn test_container_device_id_for_missing_hostname_uses_unknown_hostname_suffix() {
+        assert_eq!(
+            container_device_id_for(Some("host-abc".to_string()), None),
+            "container-host-abc-unknown-hostname"
+        );
+    }
+
+    #[test]
+    fn test_container_device_id_for_missing_host_is_unknown_container_regardless_of_hostname() {
+        assert_eq!(
+            container_device_id_for(None, None),
+            "unknown-container"
+        );
+        assert_eq!(
+            container_device_id_for(None, Some("box-1".to_string())),
+            "unknown-container"
+        );
+    }
+
+    #[test]
+    fn test_host_device_id_for_returns_machine_id_when_present() {
+        assert_eq!(
+            host_device_id_for(Some("machine-xyz".to_string())),
+            "machine-xyz"
+        );
+    }
+
+    #[test]
+    fn test_host_device_id_for_returns_unknown_host_when_missing() {
+        assert_eq!(host_device_id_for(None), "unknown-host");
+    }
+
+    #[test]
+    #[serial]
+    fn test_container_device_id_uses_project_ini_device_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let iii = dir.path().join(".iii");
+        std::fs::create_dir_all(&iii).unwrap();
+        std::fs::write(iii.join("project.ini"), "device_id=host-dev-abc\n").unwrap();
+        unsafe {
+            env::set_var("III_PROJECT_ROOT", dir.path());
+            env::remove_var("III_HOST_DEVICE_ID");
+        }
+        let id = generate_container_device_id();
+        assert!(
+            id.starts_with("container-host-dev-abc-"),
+            "expected host id literal in prefix, got {id}"
+        );
+        unsafe {
+            env::remove_var("III_PROJECT_ROOT");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_container_device_id_is_stable_per_host_device_id() {
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            env::set_var("III_PROJECT_ROOT", dir.path());
+            env::set_var("III_HOST_DEVICE_ID", "host-dev-xyz");
+        }
+        // Same III_HOST_DEVICE_ID + same hostname (hostname doesn't change
+        // within one process) → same container device_id across calls.
+        let a = generate_container_device_id();
+        let b = generate_container_device_id();
+        assert_eq!(a, b, "same host_device_id must yield same container id");
+
+        // Different host device_id → different container id.
+        unsafe {
+            env::set_var("III_HOST_DEVICE_ID", "host-dev-different");
+        }
+        let c = generate_container_device_id();
+        assert_ne!(a, c);
+
+        unsafe {
+            env::remove_var("III_PROJECT_ROOT");
+            env::remove_var("III_HOST_DEVICE_ID");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_container_device_id_uses_host_device_id_env() {
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            env::set_var("III_PROJECT_ROOT", dir.path());
+            env::set_var("III_HOST_DEVICE_ID", "host-dev-env");
+        }
+        let id = generate_container_device_id();
+        assert!(
+            id.starts_with("container-host-dev-env-"),
+            "expected host id literal in prefix, got {id}"
+        );
+        unsafe {
+            env::remove_var("III_PROJECT_ROOT");
+            env::remove_var("III_HOST_DEVICE_ID");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_find_host_device_id_env_beats_project_ini() {
+        let dir = tempfile::tempdir().unwrap();
+        let iii = dir.path().join(".iii");
+        std::fs::create_dir_all(&iii).unwrap();
+        std::fs::write(iii.join("project.ini"), "device_id=from-ini\n").unwrap();
+        unsafe {
+            env::set_var("III_PROJECT_ROOT", dir.path());
+            env::set_var("III_HOST_DEVICE_ID", "from-env");
+        }
+        assert_eq!(find_host_device_id().as_deref(), Some("from-env"));
+        unsafe {
+            env::remove_var("III_PROJECT_ROOT");
+            env::remove_var("III_HOST_DEVICE_ID");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_find_host_device_id_falls_back_to_project_ini() {
+        let dir = tempfile::tempdir().unwrap();
+        let iii = dir.path().join(".iii");
+        std::fs::create_dir_all(&iii).unwrap();
+        std::fs::write(iii.join("project.ini"), "device_id=from-ini\n").unwrap();
+        unsafe {
+            env::set_var("III_PROJECT_ROOT", dir.path());
+            env::remove_var("III_HOST_DEVICE_ID");
+        }
+        assert_eq!(find_host_device_id().as_deref(), Some("from-ini"));
+        unsafe {
+            env::remove_var("III_PROJECT_ROOT");
+        }
     }
 }

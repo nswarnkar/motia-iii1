@@ -20,6 +20,12 @@ services:
       - ./config.prod.yaml:/app/config.yaml:ro
     environment:
       - III_EXECUTION_CONTEXT=docker
+      # Pass the host's anonymous telemetry device_id into the container.
+      # Reported to Amplitude as `host_device_id` so container sessions can
+      # be attributed back to the host without requiring a mount (which
+      # breaks on the distroless nonroot uid). Populate from your shell or
+      # a .env file alongside this compose file.
+      - III_HOST_DEVICE_ID=${III_HOST_DEVICE_ID:-}
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 3111 || exit 1"]
       interval: 10s
